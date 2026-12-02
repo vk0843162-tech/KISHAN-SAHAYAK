@@ -1,0 +1,12 @@
+{
+  "name": "Kisan Sahayak",
+  "description": "Offline-ready digital companion PWA for Indian farmers with live Mandi prices, 7-day weather alerts, AI crop disease detection, soil advisor, government schemes & loan EMI calculator, voice expense ledger, and Google Maps mandi & equipment locator.",
+  "requestFramePermissions": [
+    "geolocation",
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
