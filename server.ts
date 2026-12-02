@@ -1,9 +1,15 @@
 import dotenv from 'dotenv';
 import express from 'express';
+import { createHash } from 'crypto';
+import { MongoClient, type Collection } from 'mongodb';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import { AGRI_INPUT_CATALOG } from './src/data/agriData.ts';
+import type {
+  GovernmentVegetablePrice,
+  GovernmentVegetablePriceResponse,
+} from './src/types.ts';
 
 dotenv.config({ path: '.env.local' });
 dotenv.config();
@@ -15,20 +21,153 @@ const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
-// Shared server-side Gemini client
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
+const OGD_RESOURCE_ID = '9ef84268-d588-465a-a308-a864a43d0070';
+const OGD_RESOURCE_URL = `https://data.gov.in/resource/${OGD_RESOURCE_ID}`;
+const OGD_API_URL = `https://api.data.gov.in/resource/${OGD_RESOURCE_ID}`;
+const VEGETABLE_COMMODITIES = new Set([
+  'Potato',
+  'Tomato',
+  'Onion',
+  'Brinjal',
+  'Cauliflower',
+  'Cabbage',
+  'Green Chilli',
+  'Bhindi',
+  'Carrot',
+  'Cucumber',
+  'Peas(Dry)',
+  'Garlic',
+  'Ginger',
+  'Spinach',
+]);
+const vegetablePriceCache = new Map<
+  string,
+  { data: GovernmentVegetablePriceResponse; expiresAt: number }
+>();
+
+interface GovernmentPriceDocument extends GovernmentVegetablePrice {
+  recordId: string;
+  source: string;
+  sourceUrl: string;
+}
+
+let governmentPriceCollectionPromise: Promise<Collection<GovernmentPriceDocument>> | null = null;
+
+function getGovernmentPriceCollection(): Promise<Collection<GovernmentPriceDocument>> | null {
+  const uri = process.env.MONGODB_URI?.trim();
+  if (!uri) return null;
+
+  if (!governmentPriceCollectionPromise) {
+    governmentPriceCollectionPromise = (async () => {
+      const client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000 });
+      await client.connect();
+      const collection = client
+        .db(process.env.MONGODB_DATABASE?.trim() || 'kisan_sahayak')
+        .collection<GovernmentPriceDocument>('government_mandi_prices');
+      await collection.createIndex({ recordId: 1 }, { unique: true });
+      await collection.createIndex({ commodity: 1, state: 1, district: 1, arrivalDateIso: 1 });
+      return collection;
+    })().catch((error: unknown) => {
+      governmentPriceCollectionPromise = null;
+      throw error;
+    });
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return governmentPriceCollectionPromise;
+}
+
+function parseGovernmentPrice(value: unknown): number | null {
+  const normalized = String(value ?? '').replace(/,/g, '').trim();
+  if (!normalized) return null;
+  const amount = Number(normalized);
+  return Number.isFinite(amount) && amount >= 0 ? amount : null;
+}
+
+function parseArrivalDate(value: unknown): { display: string; iso: string } | null {
+  const display = String(value ?? '').trim();
+  const match = display.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (match) {
+    const [, dayText, monthText, yearText] = match;
+    const day = Number(dayText);
+    const month = Number(monthText);
+    const year = Number(yearText);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (
+      date.getUTCFullYear() !== year ||
+      date.getUTCMonth() !== month - 1 ||
+      date.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return { display, iso: date.toISOString().slice(0, 10) };
+  }
+
+  const isoMatch = display.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!isoMatch) return null;
+  const date = new Date(`${display}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== display) return null;
+  return { display, iso: date.toISOString().slice(0, 10) };
+}
+
+function priceRecordId(record: GovernmentVegetablePrice): string {
+  return createHash('sha256')
+    .update([
+      record.commodity,
+      record.variety,
+      record.market,
+      record.district,
+      record.state,
+      record.arrivalDateIso,
+    ].join('|').toLowerCase())
+    .digest('hex');
+}
+
+async function saveGovernmentPrices(
+  records: GovernmentVegetablePrice[],
+): Promise<GovernmentVegetablePriceResponse['historyStorage']> {
+  let collectionPromise: Promise<Collection<GovernmentPriceDocument>> | null;
+  try {
+    collectionPromise = getGovernmentPriceCollection();
+    if (!collectionPromise) {
+      return {
+        status: 'not-configured',
+        message: 'MongoDB history is not enabled. Configure MONGODB_URI to save price history.',
+      };
+    }
+
+    const collection = await collectionPromise;
+    if (records.length === 0) {
+      return { status: 'saved', message: 'MongoDB history is configured; this query returned no records to store.' };
+    }
+
+    await collection.bulkWrite(
+      records.map((record) => ({
+        updateOne: {
+          filter: { recordId: priceRecordId(record) },
+          update: {
+            $set: {
+              ...record,
+              recordId: priceRecordId(record),
+              source: 'Open Government Data Platform (data.gov.in)',
+              sourceUrl: OGD_RESOURCE_URL,
+            },
+          },
+          upsert: true,
+        },
+      })),
+      { ordered: false },
+    );
+    return { status: 'saved', message: 'Official price history is being stored in MongoDB.' };
+  } catch (error) {
+    console.error('Government mandi price history could not be saved:', error instanceof Error ? error.name : 'Unknown error');
+    return {
+      status: 'failed',
+      message: 'Official prices were fetched, but MongoDB history could not be saved. Check the server MongoDB connection.',
+    };
+  }
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function getErrorText(err: unknown): string {
@@ -40,59 +179,86 @@ function getErrorText(err: unknown): string {
   }
 }
 
-function isQuotaOrRateLimitError(err: unknown): boolean {
-  const status = (err as { status?: number; code?: number })?.status ?? (err as { code?: number })?.code;
-  if (status === 429) return true;
-  const text = getErrorText(err);
-  return text.includes('RESOURCE_EXHAUSTED') || text.includes('"code":429') || text.toLowerCase().includes('quota');
+// ==================== GEMINI HELPERS ====================
+const GEMINI_TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash-lite';
+const GEMINI_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-2.1';
+
+function getAi(): GoogleGenAI | null {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  return key ? new GoogleGenAI({ apiKey: key }) : null;
 }
 
-function isTransientServerError(err: unknown): boolean {
-  const status = (err as { status?: number; code?: number })?.status ?? (err as { code?: number })?.code;
-  if (status === 503 || status === 500) return true;
-  const text = getErrorText(err);
-  return text.includes('UNAVAILABLE') || text.includes('ECONNRESET') || text.includes('ETIMEDOUT');
+function geminiHttpStatus(err: unknown): number {
+  const s = (err as { status?: number })?.status;
+  return typeof s === 'number' ? s : 0;
 }
 
-function formatGeminiError(err: unknown, fallback: string): { status: number; message: string; code: string } {
-  const text = getErrorText(err);
-  if (isQuotaOrRateLimitError(err)) {
+function geminiUserMessage(err: unknown, fallback: string): { status: number; message: string } {
+  const s = geminiHttpStatus(err);
+  if (s === 429) {
     return {
       status: 429,
-      code: 'RESOURCE_EXHAUSTED',
-      message:
-        'AI request quota limit was reached. Please wait a moment and try again, or attach a billing-enabled API key in Settings > Secrets for higher limits.',
+      message: 'Gemini API quota/billing limit reached. Enable billing or check model access and quota in Google AI Studio, then retry.',
     };
   }
-  if (text.includes('API_KEY_INVALID') || text.includes('PERMISSION_DENIED') || text.includes('GEMINI_API_KEY is not configured')) {
+  if (s === 404) {
     return {
-      status: 403,
-      code: 'API_KEY_INVALID',
-      message: 'Gemini API key is missing or invalid. Please check your API key in Settings > Secrets.',
+      status: 503,
+      message: 'The configured Gemini model is unavailable. Update GEMINI_TEXT_MODEL or GEMINI_IMAGE_MODEL in .env.local and restart.',
     };
   }
-  return {
-    status: 502,
-    code: 'UPSTREAM_ERROR',
-    message: fallback,
-  };
+  if (s === 400 || s === 401 || s === 403) return { status: 403, message: 'Gemini API key invalid hai ya permission nahi hai. GEMINI_API_KEY check karo.' };
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+    return { status: 502, message: 'Request time out ho gayi. Dobara try karo.' };
+  }
+  return { status: 502, message: fallback };
 }
 
-async function withTransientRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      if (attempt < maxRetries && isTransientServerError(err)) {
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-        continue;
-      }
-      throw err;
+function extractGroundingSources(res: any, defaultTitle: string) {
+  const chunks: any[] = res?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+  return chunks
+    .filter((c) => typeof c?.web?.uri === 'string')
+    .map((c) => ({ title: c.web.title || defaultTitle, uri: c.web.uri as string }))
+    .filter((s, i, list) => list.findIndex((x) => x.uri === s.uri) === i)
+    .slice(0, 6);
+}
+
+function parseJsonLoose(text: string): any {
+  const cleaned = text.replace(/```json|```/g, '').trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  return JSON.parse(start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned);
+}
+
+// Generic helper: send any prompt to Gemini and get text back
+async function askGemini(prompt: string, model = 'gemini-2.5-flash'): Promise<string> {
+  const ai = getAi();
+  if (!ai) throw new Error('GEMINI_API_KEY is not configured on the server.');
+
+  try {
+    const response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+    });
+
+    return response.text ?? '';
+  } catch (error: any) {
+    console.error('Gemini API Error:', getErrorText(error));
+
+    if (error.status === 429) {
+      return 'API limit reached. Please try again later.';
     }
+
+    if (error.status === 503) {
+      return 'AI service temporarily unavailable.';
+    }
+
+    if (error.status === 404) {
+      return 'Please check Gemini model and API endpoint.';
+    }
+
+    throw error;
   }
-  throw lastErr;
 }
 
 // Simple in-memory caches (1–2 hours) and in-flight deduping to reduce upstream quota load
@@ -104,9 +270,6 @@ const weatherCache = new Map<string, CacheEntry<unknown>>();
 const mandiCache = new Map<string, CacheEntry<unknown>>();
 const mandiInFlight = new Map<string, Promise<unknown>>();
 const schemesCache = new Map<string, CacheEntry<unknown>>();
-
-// Track when Google Search Grounding hits 429 so we gracefully fall back without hammering quota
-let searchGroundingCooldownUntil = 0;
 
 // ==================== 1. WEATHER API (Open-Meteo + Retry + MET Norway Live Fallback + Rain Alert) ====================
 const weatherInFlight = new Map<string, Promise<unknown>>();
@@ -355,121 +518,43 @@ app.get('/api/weather', async (req, res) => {
   }
 });
 
-// ==================== 2. MANDI PRICES (OpenAI Responses API + Web Search) ====================
+// ==================== 2. MANDI PRICES (Gemini + Google Search grounding) ====================
 async function fetchMandiPricesPayload(crop: string, district: string, state: string, lang: 'en' | 'hi') {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    throw new Error('OPENAI_API_KEY is not configured on the server.');
-  }
+  const ai = getAi();
+  if (!ai) throw new Error('GEMINI_API_KEY is not configured on the server.');
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  const response = await fetch('https://api.openai.com/v1/responses', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: process.env.OPENAI_SEARCH_MODEL || 'gpt-6.2-astra',
-      tools: [{ type: 'web_search' }],
-      include: ['web_search_call.action.sources'],
-      input:
-        `Search the web for current Agmarknet, eNAM, or official Indian APMC mandi prices for ${crop} ` +
-        `in or near ${district}, ${state}, India, in INR per quintal. Today is ${todayIso}. ` +
-        `Use current sources, prefer official government sources, and do not invent prices. ` +
-        `If you cannot verify a price, omit that mandi rather than estimate it. Return 4 to 6 nearby mandi records when sources support them. ` +
-        `Write summary and MSP note in ${lang === 'hi' ? 'simple Hindi in Devanagari' : 'clear English'}.`,
-      text: {
-        format: {
-          type: 'json_schema',
-          name: 'mandi_prices',
-          strict: true,
-          schema: {
-            type: 'object',
-            properties: {
-              summary: { type: 'string' },
-              mspNote: { type: 'string' },
-              records: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    crop: { type: 'string' },
-                    mandi: { type: 'string' },
-                    district: { type: 'string' },
-                    state: { type: 'string' },
-                    min_price: { type: 'integer' },
-                    max_price: { type: 'integer' },
-                    modal_price: { type: 'integer' },
-                    date: { type: 'string' },
-                    variety: { type: 'string' },
-                  },
-                  required: ['crop', 'mandi', 'district', 'state', 'min_price', 'max_price', 'modal_price', 'date', 'variety'],
-                  additionalProperties: false,
-                },
-              },
-            },
-            required: ['summary', 'mspNote', 'records'],
-            additionalProperties: false,
-          },
-        },
-      },
-    }),
-    signal: AbortSignal.timeout(120_000),
+  const prompt =
+    `Search the web for current Agmarknet, eNAM, or official Indian APMC mandi prices for ${crop} ` +
+    `in or near ${district}, ${state}, India, in INR per quintal. Today is ${todayIso}. ` +
+    `Prefer official government sources and never invent prices. If you cannot verify a price, omit that mandi. ` +
+    `Return 4 to 6 nearby mandi records when sources support them. ` +
+    `Write summary and mspNote in ${lang === 'hi' ? 'simple Hindi in Devanagari' : 'clear English'}.\n` +
+    `Respond with ONLY valid JSON, no markdown, in exactly this shape:\n` +
+    `{"summary":"","mspNote":"","records":[{"crop":"","mandi":"","district":"","state":"","min_price":0,"max_price":0,"modal_price":0,"date":"","variety":""}]}`;
+
+  const res = await ai.models.generateContent({
+    model: GEMINI_TEXT_MODEL,
+    contents: prompt,
+    config: { tools: [{ googleSearch: {} }], abortSignal: AbortSignal.timeout(120_000) },
   });
 
-  if (!response.ok) {
-    if (response.status === 401 || response.status === 403) {
-      throw new Error('OPENAI_API_KEY is invalid or does not have permission.');
-    }
-    if (response.status === 429) {
-      throw new Error('OpenAI API rate limit or usage quota was reached.');
-    }
-    console.error(`Mandi search API returned HTTP ${response.status}.`);
-    throw new Error('The live mandi search service could not complete the request.');
-  }
-
-  const result = (await response.json()) as {
-    output?: Array<{
-      type?: string;
-      action?: { sources?: Array<{ title?: string; url?: string }> };
-      content?: Array<{
-        type?: string;
-        text?: string;
-        annotations?: Array<{ type?: string; title?: string; url?: string }>;
-      }>;
-    }>;
-  };
-  const messageContent = result.output
-    ?.filter((item) => item.type === 'message')
-    .flatMap((item) => item.content ?? [])
-    .find((item) => item.type === 'output_text');
-  if (!messageContent?.text) {
-    throw new Error('Could not read the structured mandi price response.');
-  }
-
-  const parsed = JSON.parse(messageContent.text) as {
+  const text = res.text;
+  if (!text) throw new Error('Could not read the mandi price response.');
+  const parsed = parseJsonLoose(text) as {
     summary: string;
     mspNote: string;
     records: Array<Record<string, unknown>>;
   };
-  const sourceCandidates = [
-    ...(result.output ?? []).flatMap((item) => item.action?.sources ?? []),
-    ...(messageContent.annotations ?? []),
-  ];
-  const sources = sourceCandidates
-    .filter((source): source is { title?: string; url: string } => typeof source.url === 'string')
-    .map((source) => ({ title: source.title || 'Market Source', uri: source.url }))
-    .filter((source, index, list) => list.findIndex((candidate) => candidate.uri === source.uri) === index)
-    .slice(0, 6);
+  const sources = extractGroundingSources(res, 'Market Source');
 
   return {
     crop,
     district,
     state,
     fetchedAt: new Date().toISOString(),
-    summary: parsed.summary,
-    mspNote: parsed.mspNote,
+    summary: parsed.summary ?? '',
+    mspNote: parsed.mspNote ?? '',
     records: Array.isArray(parsed.records) ? parsed.records : [],
     sources,
     grounded: sources.length > 0,
@@ -504,25 +589,208 @@ app.get('/api/prices', async (req, res) => {
     res.json(payload);
   } catch (err) {
     const text = getErrorText(err);
-    const isQuota = text.includes('quota') || text.includes('rate limit');
-    const isKeyError = text.includes('OPENAI_API_KEY');
-    const timedOut = err instanceof Error && err.name === 'TimeoutError';
-    const status = isQuota ? 429 : isKeyError ? (text.includes('not configured') ? 503 : 403) : 502;
-    const message = isQuota
-      ? 'OpenAI API usage limit reached. Check your API billing or try again later.'
-      : isKeyError
-        ? text.includes('not configured')
-          ? 'OpenAI API key is not configured. Add OPENAI_API_KEY to .env.local and restart the server.'
-          : 'OpenAI API key is invalid. Add a valid OPENAI_API_KEY to .env.local and restart the server.'
-        : timedOut
-          ? 'Live mandi search timed out. Please try again.'
-          : 'Failed to fetch live mandi prices. Please try again shortly.';
-    console.error('Mandi prices API error:', isKeyError ? 'OpenAI API key configuration issue.' : text);
-    res.status(status).json({ error: message, code: isQuota ? 'RESOURCE_EXHAUSTED' : isKeyError ? 'OPENAI_API_KEY_ERROR' : 'UPSTREAM_ERROR' });
+    const isKeyError = text.includes('GEMINI_API_KEY');
+    const mapped = geminiUserMessage(err, 'Live mandi prices fetch nahi ho paaye. Thodi der baad try karo.');
+    const notConfigured = text.includes('not configured');
+    const status = isKeyError ? (notConfigured ? 503 : 403) : mapped.status;
+    const message = isKeyError
+      ? 'Gemini API key set nahi hai. .env.local mein GEMINI_API_KEY add karo aur server restart karo.'
+      : mapped.message;
+    console.error('Mandi prices API error:', isKeyError ? 'Gemini key config issue.' : text);
+    res.status(status).json({ error: message, code: status === 429 ? 'RESOURCE_EXHAUSTED' : 'UPSTREAM_ERROR' });
   }
 });
 
-// ==================== 3. DISEASE & PEST DETECTION (OpenAI Vision) ====================
+app.get('/api/government/vegetable-prices', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const commodity = typeof req.query.commodity === 'string' ? req.query.commodity.trim() : '';
+  const state = typeof req.query.state === 'string' ? req.query.state.trim().slice(0, 80) : '';
+  const district = typeof req.query.district === 'string' ? req.query.district.trim().slice(0, 80) : '';
+  const market = typeof req.query.market === 'string' ? req.query.market.trim().slice(0, 100) : '';
+  const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+
+  if (!VEGETABLE_COMMODITIES.has(commodity)) {
+    res.status(400).json({ error: 'Select a supported vegetable commodity.' });
+    return;
+  }
+  if (!state || !district) {
+    res.status(400).json({ error: 'State and district are required to search official mandi prices.' });
+    return;
+  }
+  if (date && !parseArrivalDate(date)) {
+    res.status(400).json({ error: 'Date must use the YYYY-MM-DD format.' });
+    return;
+  }
+
+  const apiKey = process.env.DATA_GOV_IN_API_KEY?.trim();
+  if (!apiKey) {
+    res.status(503).json({
+      error: 'Official mandi data is not configured. Add DATA_GOV_IN_API_KEY to .env.local and restart the server.',
+      code: 'OGD_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  const cacheKey = [commodity, state, district, market, date].join('|').toLowerCase();
+  const cached = vegetablePriceCache.get(cacheKey);
+  if (req.query.refresh !== 'true' && cached && cached.expiresAt > Date.now()) {
+    res.json(cached.data);
+    return;
+  }
+
+  try {
+    const url = new URL(OGD_API_URL);
+    url.searchParams.set('api-key', apiKey);
+    url.searchParams.set('format', 'json');
+    url.searchParams.set('limit', '1000');
+    url.searchParams.set('filters[commodity]', commodity);
+    url.searchParams.set('filters[state]', state);
+    url.searchParams.set('filters[district]', district);
+    if (market) url.searchParams.set('filters[market]', market);
+    if (date) {
+      const [year, month, day] = date.split('-');
+      url.searchParams.set('filters[arrival_date]', `${Number(day)}/${Number(month)}/${year}`);
+    }
+
+    const response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        res.status(502).json({
+          error: 'The official data.gov.in API rejected the configured key or access. Check DATA_GOV_IN_API_KEY and the dataset subscription.',
+          code: 'OGD_ACCESS_ERROR',
+        });
+        return;
+      }
+      if (response.status === 429) {
+        res.status(503).json({
+          error: 'The official data.gov.in service rate limit was reached. Please retry later.',
+          code: 'OGD_RATE_LIMIT',
+        });
+        return;
+      }
+      res.status(502).json({
+        error: 'The official data.gov.in service is temporarily unavailable.',
+        code: 'OGD_UPSTREAM_ERROR',
+      });
+      return;
+    }
+
+    const payload = await response.json() as { records?: Array<Record<string, unknown>> };
+    const retrievedAt = new Date().toISOString();
+    const records: GovernmentVegetablePrice[] = (Array.isArray(payload.records) ? payload.records : [])
+      .map((row) => {
+        const arrival = parseArrivalDate(row.arrival_date);
+        const minPrice = parseGovernmentPrice(row.min_price);
+        const maxPrice = parseGovernmentPrice(row.max_price);
+        const modalPrice = parseGovernmentPrice(row.modal_price);
+        const marketName = String(row.market ?? '').trim();
+        const actualDistrict = String(row.district ?? '').trim();
+        const actualState = String(row.state ?? '').trim();
+        const actualCommodity = String(row.commodity ?? '').trim();
+        if (
+          !arrival ||
+          minPrice === null ||
+          maxPrice === null ||
+          modalPrice === null ||
+          !marketName ||
+          !actualDistrict ||
+          !actualState ||
+          !actualCommodity
+        ) {
+          return null;
+        }
+
+        const record: GovernmentVegetablePrice = {
+          id: '',
+          commodity: actualCommodity,
+          variety: String(row.variety ?? '').trim(),
+          market: marketName,
+          district: actualDistrict,
+          state: actualState,
+          minPrice,
+          maxPrice,
+          modalPrice,
+          arrivalDate: arrival.display,
+          arrivalDateIso: arrival.iso,
+          retrievedAt,
+        };
+        record.id = priceRecordId(record);
+        return record;
+      })
+      .filter((record): record is GovernmentVegetablePrice => record !== null);
+
+    const historyStorage = await saveGovernmentPrices(records);
+    const result: GovernmentVegetablePriceResponse = {
+      commodity,
+      district,
+      state,
+      retrievedAt,
+      source: 'Open Government Data Platform (data.gov.in)',
+      sourceUrl: OGD_RESOURCE_URL,
+      records,
+      historyStorage,
+    };
+    vegetablePriceCache.set(cacheKey, { data: result, expiresAt: Date.now() + 15 * 60 * 1000 });
+    res.json(result);
+  } catch (error) {
+    console.error('Official vegetable mandi prices request failed:', error instanceof Error ? error.name : 'Unknown error');
+    res.status(502).json({
+      error: 'Could not retrieve official mandi prices. Check the server connection and retry.',
+      code: 'OGD_REQUEST_FAILED',
+    });
+  }
+});
+
+app.get('/api/government/vegetable-price-history', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const commodity = typeof req.query.commodity === 'string' ? req.query.commodity.trim() : '';
+  const state = typeof req.query.state === 'string' ? req.query.state.trim().slice(0, 80) : '';
+  const district = typeof req.query.district === 'string' ? req.query.district.trim().slice(0, 80) : '';
+
+  if (!VEGETABLE_COMMODITIES.has(commodity) || !state || !district) {
+    res.status(400).json({ error: 'A supported commodity, state, and district are required.' });
+    return;
+  }
+
+  try {
+    const collectionPromise = getGovernmentPriceCollection();
+    if (!collectionPromise) {
+      res.status(503).json({
+        status: 'not-configured',
+        records: [],
+        message: 'Price history is unavailable until MONGODB_URI is configured on the server.',
+      });
+      return;
+    }
+
+    const collection = await collectionPromise;
+    const since = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const records = await collection
+      .find({
+        commodity: new RegExp(`^${escapeRegex(commodity)}$`, 'i'),
+        state: new RegExp(`^${escapeRegex(state)}$`, 'i'),
+        district: new RegExp(`^${escapeRegex(district)}$`, 'i'),
+        arrivalDateIso: { $gte: since },
+      })
+      .sort({ arrivalDateIso: 1, market: 1 })
+      .limit(1000)
+      .toArray();
+
+    res.json({
+      status: 'available',
+      records: records.map(({ recordId: _recordId, source: _source, sourceUrl: _sourceUrl, ...record }) => record),
+    });
+  } catch (error) {
+    console.error('Government mandi price history could not be loaded:', error instanceof Error ? error.name : 'Unknown error');
+    res.status(503).json({
+      status: 'failed',
+      records: [],
+      message: 'Could not read government price history from MongoDB. Check the server database connection.',
+    });
+  }
+});
+
+// ==================== 3. DISEASE & PEST DETECTION (Gemini Vision) ====================
 app.post('/api/disease-detect', async (req, res) => {
   const { imageBase64, mimeType, cropHint, lang } = req.body ?? {};
   if (typeof imageBase64 !== 'string' || imageBase64.length < 100) {
@@ -534,10 +802,10 @@ app.post('/api/disease-detect', async (req, res) => {
     return;
   }
 
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
+  const ai = getAi();
+  if (!ai) {
     res.status(503).json({
-      error: 'OpenAI API key is missing. Add OPENAI_API_KEY to .env.local and restart the server.',
+      error: 'Gemini API key is missing. Add GEMINI_API_KEY to .env.local and restart the server.',
       code: 'API_KEY_MISSING',
     });
     return;
@@ -554,104 +822,53 @@ app.post('/api/disease-detect', async (req, res) => {
     `Be honest about visual uncertainty and give a confidence score from 0 to 100.`;
 
   try {
-    const response = await fetch('https://api.openai.com/v1/responses', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: process.env.OPENAI_VISION_MODEL || 'gpt-4.1-mini',
-        input: [
-          {
-            role: 'user',
-            content: [
-              { type: 'input_text', text: promptText },
-              {
-                type: 'input_image',
-                image_url: `data:${safeMime};base64,${imageBase64}`,
-                detail: 'auto',
-              },
-            ],
-          },
-        ],
-        text: {
-          format: {
-            type: 'json_schema',
-            name: 'disease_analysis',
-            strict: true,
-            schema: {
-              type: 'object',
-              properties: {
-                cropDetected: { type: 'string' },
-                diseaseName: { type: 'string' },
-                isHealthy: { type: 'boolean' },
-                confidence: { type: 'integer' },
-                severity: { type: 'string' },
-                symptoms: { type: 'array', items: { type: 'string' } },
-                organicRemedy: { type: 'string' },
-                chemicalRemedy: { type: 'string' },
-                dosage: { type: 'string' },
-                preventiveSteps: { type: 'array', items: { type: 'string' } },
-                expertNote: { type: 'string' },
-              },
-              required: [
-                'cropDetected',
-                'diseaseName',
-                'isHealthy',
-                'confidence',
-                'severity',
-                'symptoms',
-                'organicRemedy',
-                'chemicalRemedy',
-                'dosage',
-                'preventiveSteps',
-                'expertNote',
-              ],
-              additionalProperties: false,
-            },
-          },
+    const result = await ai.models.generateContent({
+      model: GEMINI_TEXT_MODEL,
+      contents: [
+        {
+          role: 'user',
+          parts: [{ inlineData: { mimeType: safeMime, data: imageBase64 } }, { text: promptText }],
         },
-      }),
-      signal: AbortSignal.timeout(120_000),
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            cropDetected: { type: Type.STRING },
+            diseaseName: { type: Type.STRING },
+            isHealthy: { type: Type.BOOLEAN },
+            confidence: { type: Type.INTEGER },
+            severity: { type: Type.STRING },
+            symptoms: { type: Type.ARRAY, items: { type: Type.STRING } },
+            organicRemedy: { type: Type.STRING },
+            chemicalRemedy: { type: Type.STRING },
+            dosage: { type: Type.STRING },
+            preventiveSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
+            expertNote: { type: Type.STRING },
+          },
+          required: [
+            'cropDetected', 'diseaseName', 'isHealthy', 'confidence', 'severity', 'symptoms',
+            'organicRemedy', 'chemicalRemedy', 'dosage', 'preventiveSteps', 'expertNote',
+          ],
+        },
+        abortSignal: AbortSignal.timeout(120_000),
+      },
     });
 
-    if (!response.ok) {
-      const message =
-        response.status === 401 || response.status === 403
-          ? 'OpenAI API key is invalid or does not have permission. Check OPENAI_API_KEY.'
-          : response.status === 429
-            ? 'The OpenAI API rate limit or usage quota was reached. Please try again later.'
-            : 'Could not analyze the crop photo. Please try again.';
-      console.error(`Disease detection API returned HTTP ${response.status}.`);
-      res.status(response.status === 429 ? 429 : 502).json({ error: message });
-      return;
-    }
-
-    const result = (await response.json()) as {
-      output?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
-    };
-    const resultText = result.output
-      ?.filter((item) => item.type === 'message')
-      .flatMap((item) => item.content ?? [])
-      .find((item) => item.type === 'output_text')?.text;
-    if (!resultText) {
-      console.error('Disease detection API response did not contain structured output.');
+    if (!result.text) {
       res.status(502).json({ error: 'Could not read the crop analysis. Please try again.' });
       return;
     }
-
-    res.json(JSON.parse(resultText));
+    res.json(JSON.parse(result.text));
   } catch (err) {
-    const timedOut = err instanceof Error && err.name === 'TimeoutError';
-    console.error('Disease detection request failed:', timedOut ? 'request timed out' : getErrorText(err));
-    res.status(502).json({
-      error: timedOut ? 'Crop analysis timed out. Please try again.' : 'Unable to reach the crop analysis service. Please try again.',
-    });
+    console.error('Disease detection request failed:', getErrorText(err));
+    const m = geminiUserMessage(err, 'Crop photo analyze nahi ho paayi. Dobara try karo.');
+    res.status(m.status).json({ error: m.message });
   }
 });
 
-// ==================== AI IMAGE GENERATION ====================
+// ==================== AI IMAGE GENERATION (Gemini Interactions API) ====================
 app.post('/api/generate-image', async (req, res) => {
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
   if (!prompt || prompt.length > 2000) {
@@ -659,201 +876,164 @@ app.post('/api/generate-image', async (req, res) => {
     return;
   }
 
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    res.status(503).json({ error: 'Image generation is not configured. Add OPENAI_API_KEY to .env.local.' });
+  const ai = getAi();
+  if (!ai) {
+    res.status(503).json({ error: 'Image generation is not configured. Add GEMINI_API_KEY to .env.local.' });
     return;
   }
 
   try {
-    const response = await fetch('https://api.openai.com/v1/images/generations', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2',
-        prompt,
-        size: '1024x1024',
-        quality: 'medium',
-        output_format: 'png',
-        n: 1,
-      }),
-      signal: AbortSignal.timeout(120_000),
+    const result = await ai.interactions.create({
+      model: GEMINI_IMAGE_MODEL,
+      input: prompt,
     });
 
-    if (!response.ok) {
-      const message =
-        response.status === 401 || response.status === 403
-          ? 'The image API key is invalid or does not have permission. Check OPENAI_API_KEY.'
-          : response.status === 429
-            ? 'The image API rate limit or usage quota was reached. Please try again later.'
-            : 'The image service could not complete the request. Please try again.';
-      console.error(`Image generation API returned HTTP ${response.status}.`);
-      res.status(response.status === 429 ? 429 : 502).json({ error: message });
-      return;
-    }
-
-    const result = (await response.json()) as { data?: Array<{ b64_json?: string }> };
-    const imageBase64 = result.data?.[0]?.b64_json;
-    if (!imageBase64) {
-      console.error('Image generation API response did not contain image data.');
+    const image = result.output_image;
+    if (!image?.data) {
       res.status(502).json({ error: 'The image service returned no image. Please try again.' });
       return;
     }
-
-    res.json({ image: `data:image/png;base64,${imageBase64}` });
+    const mime = image.mime_type || 'image/png';
+    res.json({ image: `data:${mime};base64,${image.data}` });
   } catch (err) {
-    const timedOut = err instanceof Error && err.name === 'TimeoutError';
-    console.error('Image generation request failed:', timedOut ? 'request timed out' : getErrorText(err));
-    res.status(502).json({
-      error: timedOut ? 'Image generation timed out. Please try again.' : 'Unable to reach the image service. Please try again.',
-    });
+    console.error('Image generation request failed:', getErrorText(err));
+    const m = geminiUserMessage(err, 'Image service request complete nahi kar paayi. Dobara try karo.');
+    res.status(m.status).json({ error: m.message });
   }
 });
 
-// ==================== 4. GOVERNMENT SCHEMES & SUBSIDIES SEARCH (Search Grounding + Quota Fallback) ====================
+// ==================== 4. GOVERNMENT SCHEMES & SUBSIDIES SEARCH (Gemini + Google Search) ====================
 app.post('/api/search-schemes', async (req, res) => {
-  try {
-    const query = String(req.body?.query || 'latest farmer subsidies and PM-KISAN update').trim().slice(0, 200);
-    const state = String(req.body?.state || 'Bihar').trim().slice(0, 80);
-    const landAcres = Number(req.body?.landAcres ?? 2);
-    const lang = req.body?.lang === 'hi' ? 'hi' : 'en';
+  const query = String(req.body?.query || 'latest farmer subsidies and PM-KISAN update').trim().slice(0, 200);
+  const state = String(req.body?.state || 'Bihar').trim().slice(0, 80);
+  const landAcres = Number(req.body?.landAcres ?? 2);
+  const lang = req.body?.lang === 'hi' ? 'hi' : 'en';
 
-    const cacheKey = `${query.toLowerCase()}|${state.toLowerCase()}|${landAcres}|${lang}`;
-    const cached = schemesCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      res.json(cached.data);
+  const cacheKey = `${query.toLowerCase()}|${state.toLowerCase()}|${landAcres}|${lang}`;
+  const cached = schemesCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.json(cached.data);
+    return;
+  }
+
+  const ai = getAi();
+  if (!ai) {
+    res.status(503).json({
+      error: 'Scheme search is not configured. Add GEMINI_API_KEY to .env.local and restart the server.',
+      code: 'GEMINI_API_KEY_MISSING',
+    });
+    return;
+  }
+
+  try {
+    const prompt =
+      `An Indian farmer in ${state} with ${landAcres} acres of farmland asks: "${query}". ` +
+      `Use web search to find current, accurate information on relevant Indian central and ${state} state agricultural schemes, subsidies, or Kisan Credit Card (KCC) rules. ` +
+      `Prefer official government sources. Include eligibility for this landholding, documents, application steps, and dates only when verified. ` +
+      `Never invent scheme details. Write in ${lang === 'hi' ? 'simple Hindi in Devanagari' : 'clear concise English'}, under 220 words.`;
+
+    const result = await ai.models.generateContent({
+      model: GEMINI_TEXT_MODEL,
+      contents: prompt,
+      config: { tools: [{ googleSearch: {} }], abortSignal: AbortSignal.timeout(120_000) },
+    });
+
+    const answer = result.text?.trim();
+    if (!answer) {
+      res.status(502).json({ error: 'Could not read scheme search results. Please try again.' });
       return;
     }
 
-    const ai = getGeminiClient();
-    const prompt =
-      `An Indian farmer in ${state} with ${landAcres} acres of farmland asks: "${query}". ` +
-      `Provide accurate, practical information on relevant Indian central and ${state} state government agricultural schemes, subsidies, or Kisan Credit Card (KCC) loan rules. ` +
-      `Write clearly in ${lang === 'hi' ? 'simple Hindi (Devanagari)' : 'clear concise English'}. ` +
-      `Include eligibility highlights, required documents, and official government portal names (e.g., pmkisan.gov.in, pmfby.gov.in, state agri portal). Keep response under 220 words in clean short paragraphs/bullets.`;
-
-    let answer = '';
-    let sources: { title: string; uri: string }[] = [];
-    let grounded = false;
-    let searchQuotaLimited = false;
-
-    const runStandard = async (quotaFlag: boolean) => {
-      const resp = await withTransientRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
-        })
-      );
-      answer = (resp.text ?? '').trim();
-      sources = [];
-      grounded = false;
-      searchQuotaLimited = quotaFlag;
-    };
-
-    if (Date.now() < searchGroundingCooldownUntil) {
-      await runStandard(true);
-    } else {
-      try {
-        const response = await withTransientRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: prompt,
-            config: {
-              tools: [{ googleSearch: {} }],
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            },
-          })
-        );
-        answer = (response.text ?? '').trim();
-        const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-        sources = chunks
-          .filter((c: { web?: { uri?: string; title?: string } }) => c.web?.uri)
-          .map((c: { web?: { uri?: string; title?: string } }) => ({
-            title: c.web?.title || 'Official Source',
-            uri: c.web?.uri || '',
-          }))
-          .slice(0, 6);
-        grounded = true;
-      } catch (err) {
-        if (isQuotaOrRateLimitError(err)) {
-          searchGroundingCooldownUntil = Date.now() + 5 * 60 * 1000;
-          console.warn('Google Search Grounding quota reached for /api/search-schemes; falling back to standard Gemini 4 Hydrogen.');
-          await runStandard(true);
-        } else {
-          throw err;
-        }
-      }
-    }
-
+    const sources = extractGroundingSources(result, 'Official Source');
     const payload = {
       answer,
       sources,
-      grounded,
-      searchQuotaLimited,
+      grounded: sources.length > 0,
+      searchQuotaLimited: false,
       fetchedAt: new Date().toISOString(),
     };
-
     schemesCache.set(cacheKey, { data: payload, expiresAt: Date.now() + 60 * 60 * 1000 });
     res.json(payload);
   } catch (err) {
-    const formatted = formatGeminiError(err, 'Failed to search schemes. Please try again shortly.');
-    console.error(`Schemes search API error (${formatted.code}):`, getErrorText(err));
-    res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+    console.error('Scheme search request failed:', getErrorText(err));
+    const m = geminiUserMessage(err, 'Scheme search tak pahunch nahi paaye. Dobara try karo.');
+    res.status(m.status).json({ error: m.message });
   }
 });
 
-// ==================== 5. VOICE EXPENSE/SALE PARSER (Gemini 4 Hydrogen) ====================
+// ==================== 5. VOICE EXPENSE/SALE PARSER (Gemini) ====================
 app.post('/api/parse-voice-expense', async (req, res) => {
+  const transcript = String(req.body?.transcript || '').trim().slice(0, 300);
+  if (!transcript) {
+    res.status(400).json({ error: 'Voice transcript is required.' });
+    return;
+  }
+
+  const ai = getAi();
+  if (!ai) {
+    res.status(503).json({
+      error: 'Voice ledger parsing is not configured. Add GEMINI_API_KEY to .env.local and restart the server.',
+      code: 'GEMINI_API_KEY_MISSING',
+    });
+    return;
+  }
+
   try {
-    const transcript = String(req.body?.transcript || '').trim().slice(0, 300);
-    if (!transcript) {
-      res.status(400).json({ error: 'Voice transcript is required.' });
+    const result = await ai.models.generateContent({
+      model: GEMINI_TEXT_MODEL,
+      contents:
+        `Parse this Indian farmer's voice note (Hindi, Hinglish, or English) into a structured farm ledger entry:\n` +
+        `"${transcript}"\n` +
+        `Examples:\n` +
+        `- "Aaj 500 rupaye ka khad kharida gehu ke liye" -> entryType: "expense", category: "Fertilizer", cropName: "Wheat", amount: 500\n` +
+        `- "Sold 10 quintal paddy at 2300" -> entryType: "sale", category: "Harvest Sale", cropName: "Paddy", quantity: 10, rate: 2300, amount: 23000\n` +
+        `If crop is not mentioned, default cropName to "General Farm". If category is unclear, choose from: Seeds, Fertilizer, Pesticide, Labor, Diesel & Tractor, Irrigation, Harvest Sale, Other. ` +
+        `Use 0 for quantity or rate when not applicable.`,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            entryType: { type: Type.STRING, enum: ['expense', 'sale'] },
+            cropName: { type: Type.STRING },
+            category: { type: Type.STRING },
+            amount: { type: Type.NUMBER },
+            quantity: { type: Type.NUMBER },
+            rate: { type: Type.NUMBER },
+            notes: { type: Type.STRING },
+          },
+          required: ['entryType', 'cropName', 'category', 'amount', 'quantity', 'rate', 'notes'],
+        },
+        abortSignal: AbortSignal.timeout(60_000),
+      },
+    });
+
+    if (!result.text) {
+      res.status(502).json({ error: 'Could not read the voice entry. Please try again.' });
       return;
     }
-
-    const ai = getGeminiClient();
-    const response = await withTransientRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents:
-          `Parse this Indian farmer's voice note (Hindi, Hinglish, or English) into a structured farm ledger entry:\n` +
-          `"${transcript}"\n` +
-          `Examples:\n` +
-          `- "Aaj 500 rupaye ka khad kharida gehu ke liye" -> entryType: "expense", category: "Fertilizer", cropName: "Wheat", amount: 500\n` +
-          `- "Sold 10 quintal paddy at 2300" -> entryType: "sale", category: "Harvest Sale", cropName: "Paddy", quantity: 10, rate: 2300, amount: 23000\n` +
-          `If crop is not mentioned, default cropName to "General Farm". If category is unclear, choose from: Seeds, Fertilizer, Pesticide, Labor, Diesel & Tractor, Irrigation, Harvest Sale, Other.`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              entryType: { type: Type.STRING, description: 'Must be "expense" or "sale"' },
-              cropName: { type: Type.STRING, description: 'Crop name in English, e.g., Wheat, Rice, Mustard, General Farm' },
-              category: { type: Type.STRING, description: 'Expense or sale category' },
-              amount: { type: Type.NUMBER, description: 'Total amount in INR' },
-              quantity: { type: Type.NUMBER, description: 'Quantity in quintals/bags if mentioned, else 0' },
-              rate: { type: Type.NUMBER, description: 'Rate per unit if mentioned, else 0' },
-              notes: { type: Type.STRING, description: 'Clean concise summary note' },
-            },
-            required: ['entryType', 'cropName', 'category', 'amount', 'quantity', 'rate', 'notes'],
-          },
-        },
-      })
-    );
-
-    const parsed = JSON.parse((response.text ?? '{}').trim());
-    res.json(parsed);
+    res.json(JSON.parse(result.text));
   } catch (err) {
-    const formatted = formatGeminiError(err, 'Failed to parse voice entry. Please try again.');
-    console.error(`Voice parse API error (${formatted.code}):`, getErrorText(err));
-    res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+    console.error('Voice parsing request failed:', getErrorText(err));
+    const m = geminiUserMessage(err, 'Voice entry parse nahi ho paayi. Dobara try karo.');
+    res.status(m.status).json({ error: m.message });
+  }
+});
+
+// ==================== GENERIC AI ASK (uses askGemini helper) ====================
+app.post('/api/ask-ai', async (req, res) => {
+  const prompt = String(req.body?.prompt || '').trim().slice(0, 2000);
+  if (!prompt) {
+    res.status(400).json({ error: 'Prompt is required.' });
+    return;
+  }
+
+  try {
+    const answer = await askGemini(prompt);
+    res.json({ answer });
+  } catch (err) {
+    const m = geminiUserMessage(err, 'AI request complete nahi ho paayi. Dobara try karo.');
+    res.status(m.status).json({ error: m.message });
   }
 });
 

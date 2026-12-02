@@ -66,6 +66,41 @@ export interface MandiResponse {
   searchQuotaLimited?: boolean;
 }
 
+export interface GovernmentVegetablePrice {
+  id: string;
+  commodity: string;
+  variety: string;
+  market: string;
+  district: string;
+  state: string;
+  minPrice: number;
+  maxPrice: number;
+  modalPrice: number;
+  arrivalDate: string;
+  arrivalDateIso: string;
+  retrievedAt: string;
+}
+
+export interface GovernmentVegetablePriceResponse {
+  commodity: string;
+  district: string;
+  state: string;
+  retrievedAt: string;
+  source: string;
+  sourceUrl: string;
+  records: GovernmentVegetablePrice[];
+  historyStorage: {
+    status: 'saved' | 'not-configured' | 'failed';
+    message: string;
+  };
+}
+
+export interface GovernmentVegetableHistoryResponse {
+  records: GovernmentVegetablePrice[];
+  status: 'available' | 'not-configured' | 'failed';
+  message?: string;
+}
+
 export interface PriceAlertDoc {
   id: string;
   ownerId: string;

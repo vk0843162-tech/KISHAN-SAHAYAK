@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Bell, CheckCircle2, ExternalLink, RefreshCw, Search, Trash2, TrendingUp } from 'lucide-react';
+import { ArrowLeft, Bell, CheckCircle2, ExternalLink, Landmark, RefreshCw, Search, Trash2, TrendingUp } from 'lucide-react';
 import { cleanText, FIELD_LIMITS, loadPriceAlerts, makeSafeDocId, savePriceAlerts } from '../lib/localStore';
 import { POPULAR_CROPS } from '../data/agriData';
 import { loadFromOfflineCache, saveToOfflineCache } from '../hooks/usePWA';
 import { DistrictOption, GpsState, Lang, MandiResponse, PriceAlertDoc } from '../types';
 import { AgriMapPanel } from './AgriMapPanel';
+import { GovernmentVegetablePricesView } from './GovernmentVegetablePricesView';
 
 interface Props {
   lang: Lang;
@@ -28,6 +29,7 @@ export const MandiPricesView: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [usingCache, setUsingCache] = useState(false);
+  const [showGovernmentVegetablePrices, setShowGovernmentVegetablePrices] = useState(false);
 
   // Price alerts persisted locally on device
   const [alerts, setAlerts] = useState<PriceAlertDoc[]>(() => loadPriceAlerts());
@@ -102,6 +104,22 @@ export const MandiPricesView: React.FC<Props> = ({
     savePriceAlerts(updated);
   };
 
+  if (showGovernmentVegetablePrices) {
+    return (
+      <div className="space-y-4">
+        <button
+          type="button"
+          onClick={() => setShowGovernmentVegetablePrices(false)}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#DCE4DA] bg-white px-4 text-sm font-semibold text-[#35463B] hover:bg-[#F3F7F2]"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          {lang === 'hi' ? 'मंडी भाव पर वापस जाएं' : 'Back to mandi prices'}
+        </button>
+        <GovernmentVegetablePricesView lang={lang} district={district} />
+      </div>
+    );
+  }
+
   const highestModal = data?.records?.reduce((max, r) => Math.max(max, Number(r.modal_price || 0)), 0) ?? 0;
 
   return (
@@ -119,6 +137,14 @@ export const MandiPricesView: React.FC<Props> = ({
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowGovernmentVegetablePrices(true)}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-[#B7D2BB] bg-[#F3F7F2] px-4 py-2 text-sm font-semibold text-[#15663A] hover:bg-[#E5EFE4] whitespace-nowrap"
+            >
+              <Landmark className="h-4 w-4" />
+              {lang === 'hi' ? 'सरकारी सब्ज़ी भाव' : 'Government vegetable prices'}
+            </button>
             {data?.summary && (
               <button
                 type="button"
