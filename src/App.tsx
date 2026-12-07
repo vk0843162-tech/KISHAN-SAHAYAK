@@ -44,6 +44,7 @@ import { LedgerView } from './components/LedgerView';
 import { MarketplaceView } from './components/MarketplaceView';
 import { CommunityExpertView } from './components/CommunityExpertView';
 import { ImageGeneratorView } from './components/ImageGeneratorView';
+import { SpeedInsights } from '@vercel/speed-insights/react';
 
 const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 
@@ -926,6 +927,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <KisanSahayakApp />
+      <SpeedInsights />
     </ErrorBoundary>
   );
 }
